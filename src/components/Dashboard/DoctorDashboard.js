@@ -1,14 +1,18 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+
 import { firestore } from '../../config/firebase';
-import { collection, getDocs, doc, updateDoc, getDoc, setDoc, arrayUnion, arrayRemove } from 'firebase/firestore';
+import { collection, getDocs, doc, updateDoc, getDoc, setDoc, arrayUnion, arrayRemove, onSnapshot } from 'firebase/firestore';
 import { getAuth, createUserWithEmailAndPassword } from 'firebase/auth';
 import { useAuth } from '../../contexts/AuthContext';
 import { FaUserMd, FaUserInjured, FaPlus, FaTrash, FaHeartbeat, FaThermometerHalf, FaLungs, FaEdit, FaUserPlus } from 'react-icons/fa';
 import './Dashboard.css';
+import emailjs from 'emailjs-com';
 
 const DoctorDashboard = () => {
   const { currentUser } = useAuth();
   const [doctorInfo, setDoctorInfo] = useState(null);
+  const [alertedPatients, setAlertedPatients] = useState({});
+  const [uiAlerts, setUiAlerts] = useState([]);
   const [myPatients, setMyPatients] = useState([]);
   const [allPatients, setAllPatients] = useState([]);
   const [availablePatients, setAvailablePatients] = useState([]);
@@ -16,6 +20,9 @@ const DoctorDashboard = () => {
   const [showAddNewPatient, setShowAddNewPatient] = useState(false);
   const [loading, setLoading] = useState(true);
   const [addPatientLoading, setAddPatientLoading] = useState(false);
+
+  // Keep refs to active patient listeners so we can clean them up
+  const patientListenersRef = useRef({});
 
   // New patient form state
   const [newPatient, setNewPatient] = useState({
@@ -28,37 +35,178 @@ const DoctorDashboard = () => {
     temperature: ''
   });
 
-  // Use useCallback to memoize functions
-  const fetchDoctorInfo = useCallback(async () => {
-    if (!currentUser?.uid) return;
-    
-    try {
-      const doctorDoc = await getDoc(doc(firestore, 'doctors', currentUser.uid));
-      if (doctorDoc.exists()) {
-        const data = doctorDoc.data();
-        setDoctorInfo(data);
-        
-        // Fetch patient details for patients assigned to this doctor
-        if (data.patients && data.patients.length > 0) {
-          const patientPromises = data.patients.map(patientId =>
-            getDoc(doc(firestore, 'patients', patientId))
-          );
-          const patientDocs = await Promise.all(patientPromises);
-          const patients = patientDocs
-            .filter(doc => doc.exists())
-            .map(doc => ({ id: doc.id, ...doc.data() }));
-          setMyPatients(patients);
-        } else {
-          setMyPatients([]);
-        }
-      }
-      setLoading(false);
-    } catch (error) {
-      console.error('Error fetching doctor info:', error);
-      setLoading(false);
-    }
-  }, [currentUser?.uid]);
+  // ── Alert: UI toast + sound + email ──────────────────────────────────────
+  const sendAlert = useCallback((patient, vitals) => {
+    const now = Date.now();
+    setAlertedPatients(prev => {
+      const lastAlertTime = prev[patient.id] || 0;
+      if (now - lastAlertTime < 60000) return prev; // 1-minute cooldown per patient
 
+      const msgs = [];
+      if (vitals.heartRate < 60 || vitals.heartRate > 100)
+        msgs.push(`Heart rate ${vitals.heartRate} bpm`);
+      if (vitals.spO2 < 95)
+        msgs.push(`SpO2 ${vitals.spO2}%`);
+      if (vitals.temperature < 36.1 || vitals.temperature > 37.2)
+        msgs.push(`Temperature ${vitals.temperature}°C`);
+
+      if (msgs.length === 0) return prev;
+
+      // Push UI toast
+      const alertId = now + Math.random();
+      setUiAlerts(a => [...a, { id: alertId, patientName: patient.name, messages: msgs }]);
+      setTimeout(() => {
+        setUiAlerts(a => a.filter(x => x.id !== alertId));
+      }, 8000);
+
+      // Sound
+      const audio = new Audio('/alert.mp3');
+      audio.play().catch(() => {});
+
+      // Email via EmailJS
+      emailjs.send(
+        'service_5v13hlv',
+        'template_6fhxyar',
+        {
+          name: patient.name,
+          heartRate: vitals.heartRate,
+          spo2: vitals.spO2,
+          temperature: vitals.temperature,
+          alertType: msgs.join(', ')
+        },
+        '31qWlpGqMndx9DzJT'
+      )
+        .then(() => console.log('Alert email sent for', patient.name))
+        .catch(err => console.error('EmailJS error:', err));
+
+      return { ...prev, [patient.id]: now };
+    });
+  }, []);
+
+  // ── Subscribe to real-time updates for a single patient ──────────────────
+  const subscribeToPatient = useCallback((patientId) => {
+    // Don't create duplicate listeners
+    if (patientListenersRef.current[patientId]) {
+      console.log(`Already subscribed to patient ${patientId}`);
+      return;
+    }
+
+    const patientRef = doc(firestore, 'patients', patientId);
+    const unsubscribe = onSnapshot(
+      patientRef,
+      (docSnap) => {
+        if (!docSnap.exists()) {
+          console.log(`Patient ${patientId} document does not exist`);
+          return;
+        }
+
+        const data = { id: docSnap.id, ...docSnap.data() };
+        
+        console.log(`🔄 Real-time update for patient ${data.name || patientId}:`, {
+          heartRate: data.vitalSigns?.heartRate,
+          spO2: data.vitalSigns?.spO2,
+          temperature: data.vitalSigns?.temperature,
+          timestamp: data.vitalSigns?.lastUpdated
+        });
+
+        // Update this specific patient in the myPatients array
+        setMyPatients(prev => {
+          const index = prev.findIndex(p => p.id === patientId);
+          if (index !== -1) {
+            // Create a new array with the updated patient data
+            const newPatients = [...prev];
+            newPatients[index] = { ...data };
+            return newPatients;
+          } else {
+            // Add new patient
+            return [...prev, { ...data }];
+          }
+        });
+
+        // Check vitals and fire alert if abnormal
+        const v = data.vitalSigns;
+        if (v) {
+          const isAbnormal =
+            v.heartRate < 60 || v.heartRate > 100 ||
+            v.spO2 < 95 ||
+            v.temperature < 36.1 || v.temperature > 37.2;
+          if (isAbnormal) sendAlert(data, v);
+        }
+      },
+      (error) => {
+        console.error(`❌ Error listening to patient ${patientId}:`, error);
+      }
+    );
+
+    patientListenersRef.current[patientId] = unsubscribe;
+    console.log(`✅ Subscribed to real-time updates for patient ${patientId}`);
+  }, [sendAlert]);
+
+  // ── Unsubscribe a patient listener ────────────────────────────────────────
+  const unsubscribeFromPatient = useCallback((patientId) => {
+    if (patientListenersRef.current[patientId]) {
+      patientListenersRef.current[patientId]();
+      delete patientListenersRef.current[patientId];
+      console.log(`🔕 Unsubscribed from patient ${patientId}`);
+    }
+  }, []);
+
+  // ── Unsubscribe all patient listeners ─────────────────────────────────────
+  const unsubscribeAll = useCallback(() => {
+    Object.keys(patientListenersRef.current).forEach(patientId => {
+      patientListenersRef.current[patientId]();
+    });
+    patientListenersRef.current = {};
+    console.log('🔕 Unsubscribed from all patients');
+  }, []);
+
+  // ── Listen to the doctor doc (to get patient ID list) ────────────────────
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+
+    console.log('👨‍⚕️ Setting up doctor dashboard for:', currentUser.uid);
+
+    const doctorRef = doc(firestore, 'doctors', currentUser.uid);
+    const unsubscribeDoctor = onSnapshot(doctorRef, async (docSnap) => {
+      if (!docSnap.exists()) {
+        console.log('No doctor document found');
+        setLoading(false);
+        return;
+      }
+
+      const data = docSnap.data();
+      setDoctorInfo(data);
+
+      const patientIds = data.patients || [];
+      console.log('📋 Current patient IDs:', patientIds);
+
+      // Unsubscribe listeners for patients no longer in list
+      Object.keys(patientListenersRef.current).forEach(id => {
+        if (!patientIds.includes(id)) {
+          unsubscribeFromPatient(id);
+          setMyPatients(prev => prev.filter(p => p.id !== id));
+        }
+      });
+
+      // Subscribe to any new patients
+      patientIds.forEach(id => subscribeToPatient(id));
+
+      // If no patients, clear the list
+      if (patientIds.length === 0) {
+        setMyPatients([]);
+      }
+
+      setLoading(false);
+    });
+
+    return () => {
+      console.log('🧹 Cleaning up doctor dashboard');
+      unsubscribeDoctor();
+      unsubscribeAll();
+    };
+  }, [currentUser?.uid, subscribeToPatient, unsubscribeFromPatient, unsubscribeAll]);
+
+  // ── Fetch all patients for the assign panel ───────────────────────────────
   const fetchAllPatients = useCallback(async () => {
     try {
       const patientsCollection = collection(firestore, 'patients');
@@ -75,12 +223,10 @@ const DoctorDashboard = () => {
 
   useEffect(() => {
     if (currentUser?.uid) {
-      fetchDoctorInfo();
       fetchAllPatients();
     }
-  }, [currentUser?.uid, fetchDoctorInfo, fetchAllPatients]);
+  }, [currentUser?.uid, fetchAllPatients]);
 
-  // Filter patients who are NOT assigned to this doctor
   useEffect(() => {
     if (doctorInfo && allPatients.length > 0) {
       const myPatientIds = doctorInfo.patients || [];
@@ -91,14 +237,11 @@ const DoctorDashboard = () => {
     }
   }, [doctorInfo, allPatients]);
 
-  // Generate dummy vital signs
-  const generateDummyVitals = () => {
-    return {
-      heartRate: Math.floor(Math.random() * (100 - 60 + 1)) + 60,
-      spO2: Math.floor(Math.random() * (100 - 95 + 1)) + 95,
-      temperature: (Math.random() * (37.5 - 36.5) + 36.5).toFixed(1)
-    };
-  };
+  const generateDummyVitals = () => ({
+    heartRate: Math.floor(Math.random() * (100 - 60 + 1)) + 60,
+    spO2: Math.floor(Math.random() * (100 - 95 + 1)) + 95,
+    temperature: (Math.random() * (37.5 - 36.5) + 36.5).toFixed(1)
+  });
 
   const fillDummyPatientData = () => {
     const vitals = generateDummyVitals();
@@ -111,15 +254,13 @@ const DoctorDashboard = () => {
     });
   };
 
-  // Add new patient (create account)
   const handleAddNewPatient = async (e) => {
     e.preventDefault();
-    
+
     if (!newPatient.name || !newPatient.email || !newPatient.password || !newPatient.age) {
       alert('❌ Please fill in all required fields.');
       return;
     }
-
     if (newPatient.password.length < 6) {
       alert('❌ Password must be at least 6 characters long.');
       return;
@@ -129,17 +270,9 @@ const DoctorDashboard = () => {
 
     try {
       const auth = getAuth();
-      
-      // Create authentication account
-      const userCredential = await createUserWithEmailAndPassword(
-        auth,
-        newPatient.email,
-        newPatient.password
-      );
-
+      const userCredential = await createUserWithEmailAndPassword(auth, newPatient.email, newPatient.password);
       const userId = userCredential.user.uid;
 
-      // Add to users collection
       await setDoc(doc(firestore, 'users', userId), {
         uid: userId,
         fullName: newPatient.name,
@@ -149,9 +282,8 @@ const DoctorDashboard = () => {
         updatedAt: new Date().toISOString()
       });
 
-      // Add to patients collection with health data and assign to current doctor
       await setDoc(doc(firestore, 'patients', userId), {
-        userId: userId,
+        userId,
         name: newPatient.name,
         email: newPatient.email,
         age: parseInt(newPatient.age),
@@ -160,7 +292,7 @@ const DoctorDashboard = () => {
         bloodType: null,
         allergies: [],
         emergencyContact: {},
-        assignedDoctorId: currentUser.uid, // Auto-assign to this doctor
+        assignedDoctorId: currentUser.uid,
         vitalSigns: {
           heartRate: parseInt(newPatient.heartRate) || 0,
           spO2: parseInt(newPatient.spO2) || 0,
@@ -170,29 +302,16 @@ const DoctorDashboard = () => {
         createdAt: new Date().toISOString()
       });
 
-      // Update doctor's patients array
       await updateDoc(doc(firestore, 'doctors', currentUser.uid), {
         patients: arrayUnion(userId)
       });
 
-      // Reset form
-      setNewPatient({
-        name: '',
-        email: '',
-        password: '',
-        age: '',
-        heartRate: '',
-        spO2: '',
-        temperature: ''
-      });
-
-      await fetchDoctorInfo();
+      setNewPatient({ name: '', email: '', password: '', age: '', heartRate: '', spO2: '', temperature: '' });
       await fetchAllPatients();
       alert('✅ Patient created and added to your care successfully!');
       setShowAddNewPatient(false);
     } catch (error) {
       console.error('Error adding patient:', error);
-      
       if (error.code === 'auth/email-already-in-use') {
         alert('❌ Error: This email is already registered.\n\nPlease use a different email address.');
       } else if (error.code === 'auth/invalid-email') {
@@ -207,20 +326,10 @@ const DoctorDashboard = () => {
     }
   };
 
-  // Assign existing patient to this doctor
   const handleAssignExistingPatient = async (patientId) => {
     try {
-      // Update doctor's patients array
-      await updateDoc(doc(firestore, 'doctors', currentUser.uid), {
-        patients: arrayUnion(patientId)
-      });
-
-      // Update patient's assignedDoctorId
-      await updateDoc(doc(firestore, 'patients', patientId), {
-        assignedDoctorId: currentUser.uid
-      });
-
-      await fetchDoctorInfo();
+      await updateDoc(doc(firestore, 'doctors', currentUser.uid), { patients: arrayUnion(patientId) });
+      await updateDoc(doc(firestore, 'patients', patientId), { assignedDoctorId: currentUser.uid });
       await fetchAllPatients();
       alert('✅ Patient assigned to your care successfully!');
       setShowAssignPatient(false);
@@ -233,17 +342,8 @@ const DoctorDashboard = () => {
   const handleRemovePatient = async (patientId) => {
     if (window.confirm('⚠️ Are you sure you want to remove this patient from your care?')) {
       try {
-        // Remove patient from doctor's patients array
-        await updateDoc(doc(firestore, 'doctors', currentUser.uid), {
-          patients: arrayRemove(patientId)
-        });
-
-        // Update patient's assignedDoctorId to null
-        await updateDoc(doc(firestore, 'patients', patientId), {
-          assignedDoctorId: null
-        });
-
-        await fetchDoctorInfo();
+        await updateDoc(doc(firestore, 'doctors', currentUser.uid), { patients: arrayRemove(patientId) });
+        await updateDoc(doc(firestore, 'patients', patientId), { assignedDoctorId: null });
         await fetchAllPatients();
         alert('✅ Patient removed from your care successfully!');
       } catch (error) {
@@ -254,13 +354,9 @@ const DoctorDashboard = () => {
   };
 
   const getVitalStatus = (type, value) => {
-    if (type === 'temperature') {
-      return value >= 36.1 && value <= 37.2 ? 'Normal' : value > 37.2 ? 'High' : 'Low';
-    } else if (type === 'heartRate') {
-      return value >= 60 && value <= 100 ? 'Normal' : value > 100 ? 'High' : 'Low';
-    } else if (type === 'spo2') {
-      return value >= 95 ? 'Good' : 'Low';
-    }
+    if (type === 'temperature') return value >= 36.1 && value <= 37.2 ? 'Normal' : value > 37.2 ? 'High' : 'Low';
+    if (type === 'heartRate') return value >= 60 && value <= 100 ? 'Normal' : value > 100 ? 'High' : 'Low';
+    if (type === 'spo2') return value >= 95 ? 'Good' : 'Low';
     return 'Unknown';
   };
 
@@ -282,11 +378,57 @@ const DoctorDashboard = () => {
 
   return (
     <div className="dashboard-container">
+
+      {/* ── Alert Toast Container ─────────────────────────────────────────── */}
+      {uiAlerts.length > 0 && (
+        <div style={{
+          position: 'fixed', top: 20, right: 20,
+          zIndex: 9999, display: 'flex',
+          flexDirection: 'column', gap: '10px'
+        }}>
+          {uiAlerts.map(alert => (
+            <div key={alert.id} style={{
+              background: '#fef2f2',
+              border: '2px solid #ef4444',
+              borderRadius: '12px',
+              padding: '16px 20px',
+              minWidth: '300px',
+              maxWidth: '380px',
+              boxShadow: '0 4px 16px rgba(0,0,0,0.15)',
+              animation: 'slideIn 0.3s ease'
+            }}>
+              <div style={{ fontWeight: 'bold', color: '#ef4444', marginBottom: '6px', fontSize: '15px' }}>
+                ⚠️ Alert — {alert.patientName}
+              </div>
+              {alert.messages.map((msg, i) => (
+                <div key={i} style={{ fontSize: '13px', color: '#7f1d1d', marginBottom: '2px' }}>
+                  • {msg}
+                </div>
+              ))}
+              <div style={{ fontSize: '11px', color: '#9ca3af', marginTop: '8px' }}>
+                Email alert sent to doctor
+              </div>
+              <button
+                onClick={() => setUiAlerts(prev => prev.filter(a => a.id !== alert.id))}
+                style={{
+                  marginTop: '8px', fontSize: '12px',
+                  background: 'none', border: 'none',
+                  color: '#ef4444', cursor: 'pointer', padding: 0
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* ── Header ───────────────────────────────────────────────────────── */}
       <div className="dashboard-header">
         <h1><FaUserMd /> Doctor Dashboard</h1>
         {doctorInfo && (
           <div>
-            <p>Welcome, Dr. {doctorInfo.name}</p>
+            <p>Welcome, Dr. {doctorInfo.fullName}</p>
             <p className="text-sm text-gray-600">
               {doctorInfo.specialization} | {doctorInfo.department}
             </p>
@@ -294,128 +436,96 @@ const DoctorDashboard = () => {
         )}
       </div>
 
-      {/* Stats Section */}
+      {/* ── Live indicator ───────────────────────────────────────────────── */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px' }}>
+        <span style={{
+          width: '10px', height: '10px', borderRadius: '50%',
+          background: '#10b981', display: 'inline-block',
+          boxShadow: '0 0 0 0 rgba(16,185,129,0.4)',
+          animation: 'pulse 2s infinite'
+        }} />
+        <span style={{ fontSize: '13px', color: '#6b7280' }}>Live vitals — updates in real time</span>
+        <style>{`
+          @keyframes pulse {
+            0% { box-shadow: 0 0 0 0 rgba(16,185,129,0.5); }
+            70% { box-shadow: 0 0 0 8px rgba(16,185,129,0); }
+            100% { box-shadow: 0 0 0 0 rgba(16,185,129,0); }
+          }
+          @keyframes slideIn {
+            from {
+              transform: translateX(100%);
+              opacity: 0;
+            }
+            to {
+              transform: translateX(0);
+              opacity: 1;
+            }
+          }
+        `}</style>
+      </div>
+
+      {/* ── Stats ────────────────────────────────────────────────────────── */}
       <div className="stats-section" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '20px', marginBottom: '30px' }}>
         <div className="stat-card" style={{ background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)', color: 'white', padding: '24px', borderRadius: '16px', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
           <div style={{ fontSize: '14px', opacity: 0.9 }}>Total Patients</div>
           <div style={{ fontSize: '32px', fontWeight: 'bold', marginTop: '8px' }}>{myPatients.length}</div>
         </div>
-        
         <div className="stat-card" style={{ background: 'linear-gradient(135deg, #f093fb 0%, #f5576c 100%)', color: 'white', padding: '24px', borderRadius: '16px', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
           <div style={{ fontSize: '14px', opacity: 0.9 }}>Specialization</div>
           <div style={{ fontSize: '20px', fontWeight: 'bold', marginTop: '8px' }}>{doctorInfo?.specialization || 'N/A'}</div>
         </div>
-
         <div className="stat-card" style={{ background: 'linear-gradient(135deg, #4facfe 0%, #00f2fe 100%)', color: 'white', padding: '24px', borderRadius: '16px', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
           <div style={{ fontSize: '14px', opacity: 0.9 }}>Department</div>
           <div style={{ fontSize: '20px', fontWeight: 'bold', marginTop: '8px' }}>{doctorInfo?.department || 'N/A'}</div>
         </div>
       </div>
 
-      {/* Action Buttons */}
+      {/* ── Action Buttons ───────────────────────────────────────────────── */}
       <div style={{ display: 'flex', gap: '16px', marginBottom: '30px', flexWrap: 'wrap' }}>
         <button
-          onClick={() => {
-            setShowAddNewPatient(!showAddNewPatient);
-            setShowAssignPatient(false);
-          }}
+          onClick={() => { setShowAddNewPatient(!showAddNewPatient); setShowAssignPatient(false); }}
           className="add-button"
           style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
         >
           <FaUserPlus /> {showAddNewPatient ? 'Cancel' : 'Add New Patient'}
         </button>
-
         <button
-          onClick={() => {
-            setShowAssignPatient(!showAssignPatient);
-            setShowAddNewPatient(false);
-          }}
+          onClick={() => { setShowAssignPatient(!showAssignPatient); setShowAddNewPatient(false); }}
           className="add-button"
-          style={{ 
-            display: 'flex', 
-            alignItems: 'center', 
-            gap: '8px',
-            background: 'linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%)'
-          }}
+          style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%)' }}
         >
           <FaEdit /> {showAssignPatient ? 'Cancel' : 'Assign Existing Patient'}
         </button>
       </div>
 
-      {/* Add New Patient Form */}
+      {/* ── Add New Patient Form ─────────────────────────────────────────── */}
       {showAddNewPatient && (
         <div className="add-user-section" style={{ marginBottom: '30px' }}>
           <h2><FaUserPlus /> Create New Patient Account</h2>
           <form onSubmit={handleAddNewPatient} className="user-form">
             <div className="form-row">
-              <input
-                type="text"
-                placeholder="Full Name *"
-                value={newPatient.name}
-                onChange={(e) => setNewPatient({...newPatient, name: e.target.value})}
-                required
-              />
-              <input
-                type="email"
-                placeholder="Email *"
-                value={newPatient.email}
-                onChange={(e) => setNewPatient({...newPatient, email: e.target.value})}
-                required
-              />
+              <input type="text" placeholder="Full Name *" value={newPatient.name}
+                onChange={(e) => setNewPatient({ ...newPatient, name: e.target.value })} required />
+              <input type="email" placeholder="Email *" value={newPatient.email}
+                onChange={(e) => setNewPatient({ ...newPatient, email: e.target.value })} required />
             </div>
             <div className="form-row">
-              <input
-                type="password"
-                placeholder="Password (min 6 characters) *"
-                value={newPatient.password}
-                onChange={(e) => setNewPatient({...newPatient, password: e.target.value})}
-                required
-                minLength="6"
-              />
-              <input
-                type="number"
-                placeholder="Age *"
-                value={newPatient.age}
-                onChange={(e) => setNewPatient({...newPatient, age: e.target.value})}
-                required
-                min="1"
-                max="150"
-              />
+              <input type="password" placeholder="Password (min 6 characters) *" value={newPatient.password}
+                onChange={(e) => setNewPatient({ ...newPatient, password: e.target.value })} required minLength="6" />
+              <input type="number" placeholder="Age *" value={newPatient.age}
+                onChange={(e) => setNewPatient({ ...newPatient, age: e.target.value })} required min="1" max="150" />
             </div>
             <div className="vitals-section">
               <h3><FaHeartbeat /> Vital Signs (Optional)</h3>
               <div className="form-row">
-                <input
-                  type="number"
-                  placeholder="Heart Rate (bpm)"
-                  value={newPatient.heartRate}
-                  onChange={(e) => setNewPatient({...newPatient, heartRate: e.target.value})}
-                  min="0"
-                  max="300"
-                />
-                <input
-                  type="number"
-                  placeholder="SpO2 (%)"
-                  value={newPatient.spO2}
-                  onChange={(e) => setNewPatient({...newPatient, spO2: e.target.value})}
-                  min="0"
-                  max="100"
-                />
-                <input
-                  type="number"
-                  step="0.1"
-                  placeholder="Temperature (°C)"
-                  value={newPatient.temperature}
-                  onChange={(e) => setNewPatient({...newPatient, temperature: e.target.value})}
-                  min="30"
-                  max="45"
-                />
+                <input type="number" placeholder="Heart Rate (bpm)" value={newPatient.heartRate}
+                  onChange={(e) => setNewPatient({ ...newPatient, heartRate: e.target.value })} min="0" max="300" />
+                <input type="number" placeholder="SpO2 (%)" value={newPatient.spO2}
+                  onChange={(e) => setNewPatient({ ...newPatient, spO2: e.target.value })} min="0" max="100" />
+                <input type="number" step="0.1" placeholder="Temperature (°C)" value={newPatient.temperature}
+                  onChange={(e) => setNewPatient({ ...newPatient, temperature: e.target.value })} min="30" max="45" />
               </div>
-              <button 
-                type="button" 
-                onClick={fillDummyPatientData}
-                className="dummy-button"
-              >
+              <button type="button" onClick={fillDummyPatientData} className="dummy-button">
                 Fill Dummy Data
               </button>
             </div>
@@ -426,7 +536,7 @@ const DoctorDashboard = () => {
         </div>
       )}
 
-      {/* Assign Existing Patient Section */}
+      {/* ── Assign Existing Patient ──────────────────────────────────────── */}
       {showAssignPatient && (
         <div className="add-user-section" style={{ marginBottom: '30px' }}>
           <h2><FaEdit /> Assign Existing Patient to Your Care</h2>
@@ -451,11 +561,7 @@ const DoctorDashboard = () => {
                       )}
                     </div>
                   </div>
-                  <button
-                    onClick={() => handleAssignExistingPatient(patient.id)}
-                    className="add-button"
-                    style={{ padding: '10px 20px' }}
-                  >
+                  <button onClick={() => handleAssignExistingPatient(patient.id)} className="add-button" style={{ padding: '10px 20px' }}>
                     <FaPlus /> Assign to Me
                   </button>
                 </div>
@@ -465,7 +571,7 @@ const DoctorDashboard = () => {
         </div>
       )}
 
-      {/* My Patients Section */}
+      {/* ── My Patients ──────────────────────────────────────────────────── */}
       <div className="users-list-section">
         <h2><FaUserInjured /> My Patients ({myPatients.length})</h2>
         <div className="patients-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(350px, 1fr))', gap: '24px', marginTop: '24px' }}>
@@ -476,24 +582,13 @@ const DoctorDashboard = () => {
           ) : (
             myPatients.map(patient => (
               <div key={patient.id} className="patient-card" style={{
-                background: 'white',
-                borderRadius: '16px',
-                padding: '24px',
+                background: 'white', borderRadius: '16px', padding: '24px',
                 boxShadow: '0 4px 12px rgba(0,0,0,0.08)',
-                border: '2px solid #e5e7eb',
-                transition: 'all 0.3s ease'
+                border: '2px solid #e5e7eb', transition: 'all 0.3s ease'
               }}>
                 {/* Patient Header */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginBottom: '20px', paddingBottom: '20px', borderBottom: '2px solid #f3f4f6' }}>
-                  <div style={{
-                    width: '56px',
-                    height: '56px',
-                    borderRadius: '12px',
-                    background: 'linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center'
-                  }}>
+                  <div style={{ width: '56px', height: '56px', borderRadius: '12px', background: 'linear-gradient(135deg, #d1fae5 0%, #a7f3d0 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <FaUserInjured color="#10b981" size={28} />
                   </div>
                   <div style={{ flex: 1 }}>
@@ -501,13 +596,20 @@ const DoctorDashboard = () => {
                     <p style={{ margin: '4px 0 0 0', color: '#6b7280', fontSize: '0.875rem' }}>{patient.email}</p>
                     <span className="info-badge" style={{ marginTop: '8px', display: 'inline-block' }}>Age: {patient.age}</span>
                   </div>
+                  {/* Live dot per card */}
+                  <div title="Live" style={{
+                    width: '10px', height: '10px', borderRadius: '50%',
+                    background: '#10b981', flexShrink: 0,
+                    boxShadow: '0 0 0 0 rgba(16,185,129,0.4)',
+                    animation: 'pulse 2s infinite'
+                  }} />
                 </div>
 
                 {/* Vital Signs */}
                 {patient.vitalSigns && (
                   <div style={{ marginBottom: '20px' }}>
                     <h4 style={{ fontSize: '0.875rem', color: '#6b7280', marginBottom: '12px', fontWeight: 600 }}>VITAL SIGNS</h4>
-                    
+
                     {/* Temperature */}
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '12px', padding: '12px', background: '#fef3c7', borderRadius: '8px' }}>
                       <FaThermometerHalf color="#f59e0b" size={24} />

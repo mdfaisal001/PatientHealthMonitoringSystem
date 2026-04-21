@@ -9,49 +9,71 @@ const Login = () => {
   const [selectedRole, setSelectedRole] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const { login } = useAuth();
+
+  // ✅ Updated (added resetPassword)
+  const { login, resetPassword } = useAuth();
   const navigate = useNavigate();
 
+  // ---------------- LOGIN ----------------
   const handleSubmit = async (e) => {
     e.preventDefault();
-    
-    // Validate role selection
+
     if (!selectedRole) {
       setError('Please select your role');
       return;
     }
-    
+
     try {
       setError('');
       setLoading(true);
-      
-      // Login and get the user's actual role from Firestore
+
       const { role } = await login(email, password);
-      
-      // Verify the selected role matches the user's actual role
-      if (role !== selectedRole) {
-        setError(`Invalid role selection. Your account is registered as ${role}.`);
+
+      // ✅ Handle missing role
+      if (!role) {
+        setError("User role not found. Please contact admin.");
         setLoading(false);
         return;
       }
-      
+
       console.log('Login successful, role:', role);
-      
-      // Navigate based on role
-      if (role === 'doctor') {
-        navigate('/doctor-dashboard', { replace: true });
-      } else if (role === 'patient') {
-        navigate('/patient-dashboard', { replace: true });
-      } else if (role === 'admin') {
-        navigate('/admin-dashboard', { replace: true });
-      } else {
-        setError('Unknown user role');
+
+      // ✅ Auto redirect based on role
+      if (role !== selectedRole) {
+        console.log("Redirecting to correct role:", role);
       }
+
+      navigate(`/${role}-dashboard`, { replace: true });
+
     } catch (err) {
       setError('Failed to log in. Please check your credentials.');
-      console.error('Login error:', err);
+      console.error(err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  // ---------------- RESET PASSWORD ----------------
+  const handleReset = async () => {
+    if (!email) {
+      setError("Please enter your email first");
+      return;
+    }
+
+    try {
+      setError('');
+      await resetPassword(email);
+      alert("✅ Password reset email sent. Check your inbox.");
+    } catch (err) {
+      console.error(err);
+
+      if (err.code === "auth/user-not-found") {
+        setError("No account found with this email");
+      } else if (err.code === "auth/invalid-email") {
+        setError("Invalid email format");
+      } else {
+        setError("Failed to send reset email");
+      }
     }
   };
 
@@ -62,10 +84,12 @@ const Login = () => {
           <h1>Smart Patient Health Monitoring System</h1>
           <p>Secure Login Portal</p>
         </div>
-        
+
         {error && <div className="error-message">{error}</div>}
-        
+
         <form onSubmit={handleSubmit} className="login-form">
+
+          {/* ROLE */}
           <div className="form-group">
             <label htmlFor="role">Select Role</label>
             <select
@@ -82,7 +106,8 @@ const Login = () => {
               <option value="admin">Admin</option>
             </select>
           </div>
-          
+
+          {/* EMAIL */}
           <div className="form-group">
             <label htmlFor="email">Email</label>
             <input
@@ -95,7 +120,8 @@ const Login = () => {
               disabled={loading}
             />
           </div>
-          
+
+          {/* PASSWORD */}
           <div className="form-group">
             <label htmlFor="password">Password</label>
             <input
@@ -108,16 +134,36 @@ const Login = () => {
               disabled={loading}
             />
           </div>
-          
+
+          {/* 🔑 FORGOT PASSWORD */}
+          <div style={{ textAlign: "right", marginTop: "8px" }}>
+            <button
+              type="button"
+              onClick={handleReset}
+              className="link-btn"
+              disabled={loading}
+            >
+              Forgot Password?
+            </button>
+          </div>
+
+          {/* LOGIN BUTTON */}
           <button type="submit" disabled={loading} className="login-button">
             {loading ? 'Logging in...' : 'Login'}
           </button>
         </form>
-        
+
+        {/* REGISTER */}
         <div className="register-section">
-          <p>Don't have an account? <Link to="/register" className="register-link">Register here</Link></p>
+          <p>
+            Don't have an account?{" "}
+            <Link to="/register" className="register-link">
+              Register here
+            </Link>
+          </p>
         </div>
-        
+
+        {/* ROLE INFO */}
         <div className="role-info">
           <p>Access Roles: Doctor | Patient | Admin</p>
         </div>

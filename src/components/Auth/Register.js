@@ -10,11 +10,15 @@ const Register = () => {
     email: '',
     password: '',
     confirmPassword: '',
+    specialization: '',
+    department: '',
     role: '',
+    age: '',
     agreeToTerms: false
   });
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
   const navigate = useNavigate();
 
   const handleChange = (e) => {
@@ -26,59 +30,34 @@ const Register = () => {
   };
 
   const validateForm = () => {
-    if (!formData.fullName.trim()) {
-      setError('Please enter your full name');
-      return false;
-    }
-    if (!formData.email.trim()) {
-      setError('Please enter your email');
-      return false;
-    }
-    if (!formData.role) {
-      setError('Please select your role');
-      return false;
-    }
-    if (formData.password.length < 6) {
-      setError('Password must be at least 6 characters');
-      return false;
-    }
-    if (formData.password !== formData.confirmPassword) {
-      setError('Passwords do not match');
-      return false;
-    }
-    if (!formData.agreeToTerms) {
-      setError('Please agree to the terms and conditions');
-      return false;
+    if (!formData.fullName.trim()) { setError('Please enter your full name'); return false; }
+    if (!formData.email.trim()) { setError('Please enter your email'); return false; }
+    if (!formData.role) { setError('Please select your role'); return false; }
+    if (formData.role === 'patient' && !formData.age) { setError('Please enter your age'); return false; }
+    if (formData.password.length < 6) { setError('Password must be at least 6 characters'); return false; }
+    if (formData.password !== formData.confirmPassword) { setError('Passwords do not match'); return false; }
+    if (!formData.agreeToTerms) { setError('Please agree to the terms and conditions'); return false; }
+    if (formData.role === 'doctor') {
+      if (!formData.specialization.trim()) { setError('Please enter specialization'); return false; }
+      if (!formData.department.trim()) { setError('Please enter department'); return false; }
     }
     return true;
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    
-    if (!validateForm()) {
-      return;
-    }
+    if (!validateForm()) return;
 
     try {
       setError('');
       setLoading(true);
 
-      // Step 1: Create user with Firebase Authentication
-      const userCredential = await createUserWithEmailAndPassword(
-        auth, 
-        formData.email, 
-        formData.password
-      );
-      
+      const userCredential = await createUserWithEmailAndPassword(auth, formData.email, formData.password);
       const user = userCredential.user;
 
-      // Step 2: Update user profile with display name
-      await updateProfile(user, {
-        displayName: formData.fullName
-      });
+      await updateProfile(user, { displayName: formData.fullName });
 
-      // Step 3: Store main user data in Firestore 'users' collection
+      // ✅ Store in users collection
       await setDoc(doc(firestore, 'users', user.uid), {
         uid: user.uid,
         fullName: formData.fullName,
@@ -88,141 +67,144 @@ const Register = () => {
         updatedAt: new Date().toISOString()
       });
 
-      // Step 4: Create role-specific document
+      // ✅ Role-specific documents
       if (formData.role === 'patient') {
         await setDoc(doc(firestore, 'patients', user.uid), {
           userId: user.uid,
+          name: formData.fullName,       // ✅ name field for PatientDashboard
+          email: formData.email,
+          age: parseInt(formData.age),   // ✅ age field
           dateOfBirth: null,
           gender: null,
           bloodType: null,
           allergies: [],
-          emergencyContact: {
-            name: '',
-            phone: '',
-            relationship: ''
-          },
+          emergencyContact: { name: '', phone: '', relationship: '' },
           assignedDoctorId: null,
+          vitalSigns: {
+            heartRate: 0,
+            spO2: 0,
+            temperature: 0,
+            lastUpdated: new Date().toISOString()
+          },
           createdAt: new Date().toISOString()
         });
       } else if (formData.role === 'doctor') {
         await setDoc(doc(firestore, 'doctors', user.uid), {
           userId: user.uid,
-          specialization: null,
-          licenseNumber: null,
-          department: null,
+          fullName: formData.fullName,
+          email: formData.email,
+          specialization: formData.specialization,
+          department: formData.department,
           patients: [],
           createdAt: new Date().toISOString()
         });
       } else if (formData.role === 'admin') {
         await setDoc(doc(firestore, 'admins', user.uid), {
           userId: user.uid,
+          fullName: formData.fullName,
           permissions: ['manage_users', 'view_reports'],
           department: 'Administration',
           createdAt: new Date().toISOString()
         });
       }
 
-      console.log('User registered successfully with role:', formData.role);
-
-      // Step 5: Navigate based on role
-      if (formData.role === 'doctor') {
-        navigate('/doctor-dashboard', { replace: true });
-      } else if (formData.role === 'patient') {
-        navigate('/patient-dashboard', { replace: true });
-      } else if (formData.role === 'admin') {
-        navigate('/admin-dashboard', { replace: true });
-      }
+      if (formData.role === 'doctor') navigate('/doctor-dashboard', { replace: true });
+      else if (formData.role === 'patient') navigate('/patient-dashboard', { replace: true });
+      else if (formData.role === 'admin') navigate('/admin-dashboard', { replace: true });
 
     } catch (err) {
       console.error('Registration error:', err);
-      
-      // Handle specific Firebase errors
-      if (err.code === 'auth/email-already-in-use') {
-        setError('This email is already registered. Please login instead.');
-      } else if (err.code === 'auth/invalid-email') {
-        setError('Invalid email address format.');
-      } else if (err.code === 'auth/weak-password') {
-        setError('Password is too weak. Please use a stronger password.');
-      } else {
-        setError('Failed to create account. Please try again.');
-      }
+      if (err.code === 'auth/email-already-in-use') setError('This email is already registered. Please login instead.');
+      else if (err.code === 'auth/invalid-email') setError('Invalid email address format.');
+      else if (err.code === 'auth/weak-password') setError('Password is too weak. Please use a stronger password.');
+      else setError('Failed to create account. Please try again.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-green-50 flex items-center justify-center p-4">
-      <div className="w-full max-w-md">
-        <div className="bg-white rounded-2xl shadow-xl p-8">
+    <div style={{
+      minHeight: '100vh',
+      background: 'linear-gradient(135deg, #e0f2fe 0%, #f0fdf4 50%, #faf5ff 100%)',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: '24px',
+      fontFamily: "'Segoe UI', system-ui, sans-serif"
+    }}>
+      <div style={{ width: '100%', maxWidth: '460px' }}>
+        <div style={{
+          background: 'white',
+          borderRadius: '24px',
+          boxShadow: '0 20px 60px rgba(0,0,0,0.12)',
+          padding: '40px',
+          border: '1px solid rgba(255,255,255,0.8)'
+        }}>
           {/* Header */}
-          <div className="text-center mb-8">
-            <h1 className="text-3xl font-bold text-gray-800 mb-2">
+          <div style={{ textAlign: 'center', marginBottom: '32px' }}>
+            <div style={{
+              width: '56px', height: '56px',
+              background: 'linear-gradient(135deg, #3b82f6, #8b5cf6)',
+              borderRadius: '16px',
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+              margin: '0 auto 16px',
+              fontSize: '24px'
+            }}>❤️</div>
+            <h1 style={{ fontSize: '26px', fontWeight: '700', color: '#1e293b', margin: '0 0 6px' }}>
               Create Account
             </h1>
-            <p className="text-gray-600 text-sm">
-              Join Smart Patient Health Monitoring System
+            <p style={{ color: '#64748b', fontSize: '14px', margin: 0 }}>
+              Smart Patient Health Monitoring System
             </p>
           </div>
 
-          {/* Error Message */}
+          {/* Error */}
           {error && (
-            <div className="mb-6 bg-red-50 border-l-4 border-red-500 text-red-700 p-4 rounded">
-              <p className="text-sm font-medium">{error}</p>
+            <div style={{
+              marginBottom: '20px',
+              background: '#fef2f2',
+              border: '1px solid #fecaca',
+              borderLeft: '4px solid #ef4444',
+              color: '#dc2626',
+              padding: '12px 16px',
+              borderRadius: '10px',
+              fontSize: '14px',
+              fontWeight: '500'
+            }}>
+              {error}
             </div>
           )}
 
-          {/* Registration Form */}
-          <form onSubmit={handleSubmit} className="space-y-5">
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+
             {/* Full Name */}
             <div>
-              <label htmlFor="fullName" className="block text-sm font-medium text-gray-700 mb-2">
-                Full Name
-              </label>
+              <label style={labelStyle}>Full Name</label>
               <input
-                type="text"
-                id="fullName"
-                name="fullName"
-                value={formData.fullName}
-                onChange={handleChange}
-                className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition duration-200 outline-none"
-                placeholder="Enter your full name"
-                required
-                disabled={loading}
+                type="text" name="fullName" value={formData.fullName}
+                onChange={handleChange} placeholder="Enter your full name"
+                required disabled={loading} style={inputStyle}
               />
             </div>
 
             {/* Email */}
             <div>
-              <label htmlFor="email" className="block text-sm font-medium text-gray-700 mb-2">
-                Email Address
-              </label>
+              <label style={labelStyle}>Email Address</label>
               <input
-                type="email"
-                id="email"
-                name="email"
-                value={formData.email}
-                onChange={handleChange}
-                className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition duration-200 outline-none"
-                placeholder="Enter your email"
-                required
-                disabled={loading}
+                type="email" name="email" value={formData.email}
+                onChange={handleChange} placeholder="Enter your email"
+                required disabled={loading} style={inputStyle}
               />
             </div>
 
-            {/* Role Selection */}
+            {/* Role */}
             <div>
-              <label htmlFor="role" className="block text-sm font-medium text-gray-700 mb-2">
-                Select Role
-              </label>
+              <label style={labelStyle}>Select Role</label>
               <select
-                id="role"
-                name="role"
-                value={formData.role}
-                onChange={handleChange}
-                className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition duration-200 outline-none bg-white"
-                required
-                disabled={loading}
+                name="role" value={formData.role}
+                onChange={handleChange} required disabled={loading}
+                style={{ ...inputStyle, background: 'white', cursor: 'pointer' }}
               >
                 <option value="">-- Choose Your Role --</option>
                 <option value="patient">Patient</option>
@@ -231,101 +213,144 @@ const Register = () => {
               </select>
             </div>
 
+            {/* ✅ Age — only for patients */}
+            {formData.role === 'patient' && (
+              <div>
+                <label style={labelStyle}>Age</label>
+                <input
+                  type="number" name="age" value={formData.age}
+                  onChange={handleChange} placeholder="Enter your age"
+                  min="1" max="150" required disabled={loading} style={inputStyle}
+                />
+              </div>
+            )}
+
+            {/* Doctor fields */}
+            {formData.role === 'doctor' && (
+              <>
+                <div>
+                  <label style={labelStyle}>Specialization</label>
+                  <input
+                    type="text" name="specialization" value={formData.specialization}
+                    onChange={handleChange} placeholder="e.g. Cardiology, Neurology"
+                    disabled={loading} style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>Department</label>
+                  <input
+                    type="text" name="department" value={formData.department}
+                    onChange={handleChange} placeholder="e.g. ICU, General Ward"
+                    disabled={loading} style={inputStyle}
+                  />
+                </div>
+              </>
+            )}
+
             {/* Password */}
             <div>
-              <label htmlFor="password" className="block text-sm font-medium text-gray-700 mb-2">
-                Password
-              </label>
+              <label style={labelStyle}>Password</label>
               <input
-                type="password"
-                id="password"
-                name="password"
-                value={formData.password}
-                onChange={handleChange}
-                className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition duration-200 outline-none"
-                placeholder="Create a password (min 6 characters)"
-                required
-                disabled={loading}
+                type="password" name="password" value={formData.password}
+                onChange={handleChange} placeholder="Min 6 characters"
+                required disabled={loading} style={inputStyle}
               />
             </div>
 
             {/* Confirm Password */}
             <div>
-              <label htmlFor="confirmPassword" className="block text-sm font-medium text-gray-700 mb-2">
-                Confirm Password
-              </label>
+              <label style={labelStyle}>Confirm Password</label>
               <input
-                type="password"
-                id="confirmPassword"
-                name="confirmPassword"
-                value={formData.confirmPassword}
-                onChange={handleChange}
-                className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent transition duration-200 outline-none"
-                placeholder="Confirm your password"
-                required
-                disabled={loading}
+                type="password" name="confirmPassword" value={formData.confirmPassword}
+                onChange={handleChange} placeholder="Repeat your password"
+                required disabled={loading} style={inputStyle}
               />
             </div>
 
-            {/* Terms and Conditions */}
-            <div className="flex items-start">
+            {/* Terms */}
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
               <input
-                type="checkbox"
-                id="agreeToTerms"
-                name="agreeToTerms"
-                checked={formData.agreeToTerms}
-                onChange={handleChange}
-                className="h-5 w-5 text-blue-600 border-gray-300 rounded focus:ring-2 focus:ring-blue-500 mt-0.5 cursor-pointer"
-                disabled={loading}
+                type="checkbox" name="agreeToTerms" checked={formData.agreeToTerms}
+                onChange={handleChange} disabled={loading}
+                style={{ width: '18px', height: '18px', marginTop: '2px', cursor: 'pointer', accentColor: '#3b82f6' }}
               />
-              <label htmlFor="agreeToTerms" className="ml-3 text-sm text-gray-600 cursor-pointer">
+              <label style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.5', cursor: 'pointer' }}>
                 I agree to the{' '}
-                <span className="text-blue-600 hover:underline">Terms and Conditions</span>
+                <span style={{ color: '#3b82f6', fontWeight: '600' }}>Terms and Conditions</span>
                 {' '}and{' '}
-                <span className="text-blue-600 hover:underline">Privacy Policy</span>
+                <span style={{ color: '#3b82f6', fontWeight: '600' }}>Privacy Policy</span>
               </label>
             </div>
 
-            {/* Submit Button */}
+            {/* Submit */}
             <button
-              type="submit"
+              type="button"
+              onClick={handleSubmit}
               disabled={loading}
-              className="w-full bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-semibold py-3 px-4 rounded-lg transition duration-200 shadow-lg hover:shadow-xl disabled:opacity-50 disabled:cursor-not-allowed transform hover:scale-[1.02]"
+              style={{
+                width: '100%',
+                background: loading ? '#94a3b8' : 'linear-gradient(135deg, #3b82f6 0%, #8b5cf6 100%)',
+                color: 'white',
+                fontWeight: '600',
+                fontSize: '15px',
+                padding: '14px',
+                borderRadius: '12px',
+                border: 'none',
+                cursor: loading ? 'not-allowed' : 'pointer',
+                transition: 'all 0.2s',
+                boxShadow: loading ? 'none' : '0 4px 15px rgba(59,130,246,0.4)',
+                marginTop: '4px'
+              }}
             >
-              {loading ? (
-                <span className="flex items-center justify-center">
-                  <svg className="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                  </svg>
-                  Creating Account...
-                </span>
-              ) : (
-                'Create Account'
-              )}
+              {loading ? '⏳ Creating Account...' : '🚀 Create Account'}
             </button>
-          </form>
+          </div>
 
-          {/* Login Link */}
-          <div className="mt-6 text-center">
-            <p className="text-sm text-gray-600">
+          {/* Login link */}
+          <div style={{ textAlign: 'center', marginTop: '24px' }}>
+            <p style={{ fontSize: '14px', color: '#64748b' }}>
               Already have an account?{' '}
-              <Link to="/login" className="text-blue-600 hover:text-blue-700 font-semibold hover:underline">
+              <Link to="/login" style={{ color: '#3b82f6', fontWeight: '600', textDecoration: 'none' }}>
                 Login here
               </Link>
             </p>
           </div>
 
-          {/* Role Info */}
-          <div className="mt-6 pt-6 border-t border-gray-200">
-            <p className="text-xs text-center text-gray-500">
-              Available Roles: Doctor | Patient | Admin
+          <div style={{
+            marginTop: '20px',
+            paddingTop: '20px',
+            borderTop: '1px solid #f1f5f9',
+            textAlign: 'center'
+          }}>
+            <p style={{ fontSize: '12px', color: '#94a3b8' }}>
+              Roles: Doctor · Patient · Admin
             </p>
           </div>
         </div>
       </div>
     </div>
   );
+};
+
+const labelStyle = {
+  display: 'block',
+  fontSize: '13px',
+  fontWeight: '600',
+  color: '#374151',
+  marginBottom: '6px'
+};
+
+const inputStyle = {
+  width: '100%',
+  padding: '12px 16px',
+  border: '1.5px solid #e2e8f0',
+  borderRadius: '10px',
+  fontSize: '14px',
+  color: '#1e293b',
+  outline: 'none',
+  transition: 'border-color 0.2s',
+  boxSizing: 'border-box',
+  fontFamily: 'inherit'
 };
 
 export default Register;
